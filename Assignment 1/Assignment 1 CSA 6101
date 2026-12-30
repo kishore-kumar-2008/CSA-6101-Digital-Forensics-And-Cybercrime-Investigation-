@@ -1,0 +1,68 @@
+import hashlib,os,random,json,time
+def dual(b): return (hashlib.sha256(b).hexdigest(),hashlib.sha3_256(b).hexdigest())
+S=["IDENTIFIED","PRESERVED","ACQUIRED","HASH_VERIFIED","VAULTED","ANALYZED","REPORTED"]
+T={("IDENTIFIED","preserve"):"PRESERVED",("PRESERVED","acquire"):"ACQUIRED",("ACQUIRED","verify"):"HASH_VERIFIED",
+("HASH_VERIFIED","vault"):"VAULTED",("VAULTED","analyse"):"ANALYZED",("ANALYZED","report"):"REPORTED"}
+EV=["preserve","acquire","verify","vault","analyse","report","alert","reimage","resolve","reject"]
+def step(st,ev,custodian=True,hash_ok=True):
+    s,prior=st
+    if s in("EXCLUDED",): return st
+    if ev=="alert": return ("QUARANTINE",prior if s=="QUARANTINE" else s)
+    if s=="QUARANTINE":
+        if ev=="reimage" and custodian: return ("PRESERVED",None)
+        if ev=="resolve" and custodian and hash_ok: return (prior,None)
+        if ev=="reject" and custodian: return ("EXCLUDED",None)
+        return st
+    if (s,ev) in T:
+        if not custodian or (ev in("verify","vault","analyse","report") and not hash_ok): return ("QUARANTINE",s)
+        return (T[(s,ev)],None)
+    return st
+def entry(prev,d):
+    d=dict(d,prev=prev); d["h"]=hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest(); return d
+def chain(n):
+    L=[];p="0"*64
+    for i in range(n):
+        e=entry(p,{"seq":i,"item":f"EV-{i%9:03d}","actor":f"INV-{i%3}"});L.append(e);p=e["h"]
+    return L
+def ok(L,anchor=None):
+    p="0"*64
+    for i,e in enumerate(L):
+        d={k:v for k,v in e.items() if k!="h"}
+        if e["prev"]!=p or e["seq"]!=i or hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest()!=e["h"]: return False
+        p=e["h"]
+    return anchor is None or (len(L),p)==anchor
+R={}
+data=os.urandom(64*1024*1024); t=time.time(); a=dual(data); R["hash_s"]=time.time()-t
+R["copy_ok"]=dual(bytes(data))==a
+det=0
+for _ in range(50):
+    b=bytearray(data[:1<<20]);base=dual(bytes(b));i=random.randrange(len(b));b[i]^=1<<random.randrange(8);det+=dual(bytes(b))!=base
+R["bitflip"]=det
+# parallel multi-source
+from concurrent.futures import ThreadPoolExecutor
+src=[os.urandom(4*1024*1024) for _ in range(12)]
+with ThreadPoolExecutor(6) as x: R["parallel"]=sum(p==q for p,q in zip(x.map(dual,src),[dual(s) for s in src]))
+L=chain(1000);anc=(len(L),L[-1]["h"])
+def mod(f):
+    M=[dict(e) for e in L];f(M);return M
+R["edit"]=not ok(mod(lambda M:M[500].update(actor="X")))
+R["delete"]=not ok(mod(lambda M:M.pop(500)))
+R["trunc_noanchor"]=not ok(L[:-5]); R["trunc_anchor"]=not ok(L[:-5],anc)
+# FSM exhaustive
+seen={("IDENTIFIED",None)};q=list(seen);n=0;bad=0
+while q:
+    st=q.pop()
+    for ev in EV:
+        for c in(True,False):
+            for h in(True,False):
+                nx=step(st,ev,c,h);n+=1
+                if nx[0] in S and nx!=st and ev!="reimage" and ev!="resolve" and (not c or (nx[0] in S[3:] and not h)): bad+=1
+                if nx not in seen: seen.add(nx);q.append(nx)
+R.update(states=len(seen),cases=n,unsafe=bad)
+# collector failure
+A=[];B=[]
+for i in range(10000):
+    if i<6000: A.append(i)
+    B.append(i)
+R["collector_retained"]=len(set(A)|set(B))
+print(json.dumps(R))
